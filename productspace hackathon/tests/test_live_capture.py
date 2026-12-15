@@ -8,7 +8,6 @@ from urllib.parse import urlsplit
 import live_capture
 from media import probe, run
 
-ROOT = Path(__file__).resolve().parents[1]
 HOSTS = {"media.example"}
 URL = "https://media.example/live.m3u8"
 
@@ -107,7 +106,7 @@ class LiveCaptureTests(unittest.TestCase):
         self.assertEqual(chat.peaks(None, 180), [])
 
     def test_capture_uses_live_edge_and_creates_playable_bounded_video(self):
-        with tempfile.TemporaryDirectory(dir=ROOT) as work:
+        with tempfile.TemporaryDirectory() as work:
             directory = Path(work)
             run(
                 [
