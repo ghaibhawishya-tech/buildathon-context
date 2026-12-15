@@ -1,6 +1,7 @@
 """Generate portable libass motion captions from a finalized cut."""
 
 import re
+from textwrap import shorten
 
 
 def clock(seconds):
@@ -12,7 +13,7 @@ def literal(word):
     return word.replace("\\", "＼").replace("{", "｛").replace("}", "｝")
 
 
-def titles(clip, platform, audio_only=False):
+def titles(clip, platform, audio_only=False, opening_hook=False):
     header = """[Script Info]
 ScriptType: v4.00+
 PlayResX: 540
@@ -27,6 +28,15 @@ Format: Layer,Start,End,Style,Name,MarginL,MarginR,MarginV,Effect,Text
 """
     duration = clip["end"] - clip["start"]
     events = []
+    if opening_hook and clip.get("title"):
+        hook = literal(shorten(clip["title"], width=64, placeholder="…"))
+        font = r"\fnNoto Sans Devanagari\fs25" if re.search("[ऀ-ॿ]", hook) else r"\fs32"
+        events.append(
+            r"Dialogue: 1,0:00:00.10,0:00:02.70,Cut,,42,55,0,,{\an8\pos(263,108)\fad(100,250)\bord3"
+            + font
+            + "}"
+            + hook
+        )
     if audio_only:
         label = literal("AFTERTONE    /    " + clip["arc"].upper())
         events.append(

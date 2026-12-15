@@ -1,9 +1,10 @@
+import re
 from bisect import bisect_left, bisect_right
 from functools import lru_cache
+
 from vaderSentiment.vaderSentiment import SentimentIntensityAnalyzer
 
 ANALYZER = SentimentIntensityAnalyzer()
-import re
 
 
 CUES = {
@@ -53,7 +54,30 @@ def parse_srt(raw):
     return sorted(rows)
 
 
-def rank(rows, feedback, levels=(), target=30, source_duration=None, reactions=()):
+def distinct_clips(candidates):
+    """Maximize the number of disjoint clips, then their combined editorial score."""
+    starts = [clip["start"] for clip in candidates]
+    next_clip = [bisect_left(starts, clip["end"] - 0.000001) for clip in candidates]
+    best = [[(0, 0, ()) for _ in range(len(candidates) + 1)] for _ in range(6)]
+    for count in range(1, 6):
+        for i in range(len(candidates) - 1, -1, -1):
+            tail_count, tail_score, tail = best[count - 1][next_clip[i]]
+            take = (tail_count + 1, tail_score + candidates[i]["score"], (i, *tail))
+            skip = best[count][i + 1]
+            best[count][i] = take if take[:2] >= skip[:2] else skip
+    return [candidates[i] for i in best[5][0][2]]
+
+
+def rank(
+    rows,
+    feedback,
+    levels=(),
+    target=30,
+    source_duration=None,
+    reactions=(),
+    *,
+    distinct=False,
+):
     duration_available = source_duration if source_duration is not None else rows[-1][1]
     if duration_available < target:
         raise ValueError(
@@ -78,6 +102,9 @@ def rank(rows, feedback, levels=(), target=30, source_duration=None, reactions=(
         max(0, min(peak["at"] - lead, duration_available - target))
         for peak in reactions
     )
+    if distinct:
+        anchors.update(range(0, int(duration_available - target) + 1, target // 3))
+        anchors.update(range(0, int(duration_available - target) + 1, target))
     ends = []
     for _, b, _ in rows:
         ends.append(max(b, ends[-1] if ends else 0))
@@ -144,6 +171,8 @@ def rank(rows, feedback, levels=(), target=30, source_duration=None, reactions=(
             ),
             default=None,
         )
+        if distinct and len(whole.split()) < 8:
+            continue
         chat_bonus = (
             reaction["strength"]
             * (1 - min(0.7, abs(reaction["at"] - start - lead) / target))
@@ -243,6 +272,8 @@ def rank(rows, feedback, levels=(), target=30, source_duration=None, reactions=(
                 else [],
             ),
         )
+    if distinct:
+        return distinct_clips(candidates)
     selected = []
     for c in sorted(candidates, key=lambda c: -c["score"]):
         if all(

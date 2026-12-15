@@ -1,12 +1,15 @@
 import os
 import re
+import shutil
 import subprocess
 import tempfile
-import shutil
 from pathlib import Path
-from kinetic import titles
+
 import imageio_ffmpeg
 import requests
+
+from framing import FIT, MODES, portrait_filter
+from kinetic import titles
 
 FF = imageio_ffmpeg.get_ffmpeg_exe()
 INPUT_FLAGS = [
@@ -160,17 +163,25 @@ def captions(clip, platform="YouTube"):
     )
 
 
-def render(source, clip, directory, platform="YouTube"):
+def render(
+    source, clip, directory, platform="YouTube", framing="fit", *, opening_hook=False
+):
     if round(clip["end"] - clip["start"], 4) < 30:
         raise ValueError("Every generated clip must be at least 30 seconds.")
-    out = directory / (clip["id"] + "-" + platform + "-motion.mp4")
+    if framing not in MODES:
+        raise ValueError("Choose a supported portrait layout.")
+    layout = "" if framing == "fit" else "-" + framing
+    hook = "-hook" if opening_hook else ""
+    out = directory / (clip["id"] + "-" + platform + layout + hook + "-motion.mp4")
     if out.exists():
         return out
     _, video = probe(source)
-    with tempfile.TemporaryDirectory(dir=directory) as d:
+    with tempfile.TemporaryDirectory(dir=directory, prefix="render-") as d:
         temp = Path(d)
         sub = temp / "type.ass"
-        sub.write_text(titles(clip, platform, audio_only=not video))
+        sub.write_text(
+            titles(clip, platform, audio_only=not video, opening_hook=opening_hook)
+        )
         (temp / "fonts").mkdir()
         shutil.copyfile(
             Path(__file__).parent / "motion/fonts/BarlowCondensed-Black.ttf",
@@ -178,7 +189,11 @@ def render(source, clip, directory, platform="YouTube"):
         )
         inputs = ["-ss", clip["start"], *INPUT_FLAGS, "-i", source]
         if video:
-            vf = "[0:v]scale=540:960:force_original_aspect_ratio=decrease,pad=540:960:(ow-iw)/2:(oh-ih)/2:color=0x181920,setsar=1"
+            vf = (
+                FIT
+                if framing == "fit"
+                else portrait_filter(FF, INPUT_FLAGS, source, clip, framing)
+            )
         else:
             inputs += ["-loop", "1", "-i", Path(__file__).parent / "static/cover.jpg"]
             vf = (

@@ -73,3 +73,27 @@ Open **Use livestream replay chat** in the link or upload form. Attach a YouTube
 Aftertone compares five-second chat bins, deduplicates known senders within a bin, and looks for unusual message volume or shared reactions such as LOL, POG and 😂. Add channel-specific words in **Extra reaction terms**. A 40-second cut targets roughly 25 seconds before the peak and 15 seconds after. Story quality and recording boundaries can move the final window. Review the evidence and approve your picks to save or export vertical 9:16 MP4s.
 
 Raw messages and author IDs are processed in memory. Aftertone stores only reaction summaries. If Sarvam is enabled, the editorial request includes the timestamp and message count for candidate clips with a chat spike. It does not send raw chat or author IDs. Replay import uses an existing chat export. Recording and buffering an active stream requires a separate live capture connection.
+
+## Personal link automation
+
+Open **Automation** to paste an approved original-media URL. The worker makes up to five non-overlapping captioned 9:16 MP4s, with an opening quote and the source audio. Use **Follow the face** for talking heads or **Webcam + gameplay** for a stream with a visible corner facecam. You can play the results in Aftertone, download them, or opt in to YouTube upload when you submit the run. See [source limits, cost research, and release status](AFTERTONE-AUTOMATION.md).
+
+### Enable the personal worker
+
+1. Set `AFTERTONE_OWNER_USER` and a strong, unique `AFTERTONE_OWNER_PASSWORD` in the server's `.env`. The private studio uses a single owner across devices. The old browser-cookie workspace remains separate from the private workspace.
+2. Put your original media on a host you control. Set `AFTERTONE_SOURCE_HOSTS` to a comma-separated list of exact hostnames. For an authorized active HLS feed, set `AFTERTONE_LIVE_HOSTS` to the exact playlist, segment, and redirect hostnames. YouTube watch links and other viewer pages are not original-media URLs.
+3. For YouTube uploads, enable YouTube Data API v3 for a Google Cloud web OAuth client. Set `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET` and `PUBLIC_URL`. Register `PUBLIC_URL/youtube/callback` as the exact redirect URI. Open **Automation** and connect the intended YouTube channel. Confirm the displayed channel name and verify the destination with a private run before choosing Public. For active public chat only, set a restricted `AFTERTONE_YOUTUBE_CHAT_API_KEY` and provide the broadcast video ID alongside your HLS URL.
+4. Submit an authorized source and choose the layout. Upload is optional. If enabled, select the visibility and audience designation and enter the title prefix and description for the batch. The worker continues after you close the page. A failed upload can resume its saved session. If YouTube reports an expired session, check YouTube Studio for any existing copy before creating another run.
+
+### Deploy on a persistent VM
+
+Use one Linux VM and a DNS hostname pointed at it. OCI Always Free is one option if an eligible instance is available. Set `AFTERTONE_DOMAIN` to the hostname and `PUBLIC_URL` to its full HTTPS origin. Make ports 80 and 443 reachable for Caddy and keep the app port private. From this folder run:
+
+```sh
+docker compose up --build -d
+docker compose logs -f studio
+```
+
+Keep the Compose project at one studio replica. Back up the named `studio-data` volume securely. It contains SQLite, rendered outputs, offline speech models, and the channel authorization. Originals are staged and removed after rendering succeeds. Remove old runs to free space. The 4 GiB automation budget is configurable through `AFTERTONE_AUTOMATION_BUDGET_MB`.
+
+Use `python -m unittest discover -s tests -v` for the local regression tests. The tests use simulated Google upload responses. A real channel connection and a private upload smoke test are part of deployment.

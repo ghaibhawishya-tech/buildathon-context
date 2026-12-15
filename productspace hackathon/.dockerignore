@@ -4,3 +4,6 @@ data
 .env
 __pycache__
 *.zip
+.agents
+exports
+.ruff_cache

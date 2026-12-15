@@ -3,8 +3,8 @@ import json
 import os
 import re
 import secrets
-import sqlite3
 import shutil
+import sqlite3
 import threading
 import time
 import uuid
@@ -16,15 +16,16 @@ from urllib.parse import urlencode, urlsplit
 
 import requests
 from dotenv import load_dotenv
-from flask import Flask, abort, jsonify, redirect, request, send_file, session
+from flask import Flask, Response, abort, jsonify, redirect, request, send_file, session
 
-from narration import narrated
+from automation import JOB_ID, Automation
 from chat import MAX_CHAT_BYTES, chat_peaks
-from sources import fetch, checked, youtube_id
 from editor import refine
-from speech import local_transcribe
 from engine import parse_srt, platform_copy, rank
-from media import captions, probe, render, transcribe, source_levels
+from media import captions, probe, render, source_levels, transcribe
+from narration import narrated
+from sources import checked, fetch, youtube_id
+from speech import local_transcribe
 
 ROOT = Path(__file__).resolve().parent
 load_dotenv(ROOT / ".env")
@@ -36,6 +37,7 @@ app.config.update(
     MAX_CONTENT_LENGTH=512 * 1024**2,
     SESSION_COOKIE_HTTPONLY=True,
     SESSION_COOKIE_SAMESITE="Lax",
+    SESSION_COOKIE_SECURE=os.getenv("PUBLIC_URL", "").startswith("https://"),
 )
 pool = ThreadPoolExecutor(max_workers=2)
 slots = threading.BoundedSemaphore(6)
@@ -63,6 +65,7 @@ with db() as c:
     CREATE TABLE IF NOT EXISTS calendar(id PRIMARY KEY,owner,project,clip,platform,copy,at REAL,auto INTEGER,status);
     CREATE TABLE IF NOT EXISTS finals(project,clip,PRIMARY KEY(project,clip));
     CREATE TABLE IF NOT EXISTS channels(owner PRIMARY KEY,refresh);
+    CREATE TABLE IF NOT EXISTS channel_destinations(owner PRIMARY KEY,channel_id NOT NULL,title NOT NULL);
     """)
     c.execute(
         "INSERT OR IGNORE INTO config VALUES('secret',?)", (secrets.token_hex(32),)
@@ -81,6 +84,8 @@ def uid():
 
 
 def owner():
+    if os.getenv("AFTERTONE_OWNER_PASSWORD"):
+        return "personal"
     if "owner" not in session:
         session["owner"] = uid()
     return session["owner"]
@@ -88,6 +93,29 @@ def owner():
 
 @app.before_request
 def guard():
+    if request.path in ("/healthz", "/privacy") and request.method in ("GET", "HEAD"):
+        return
+    password = os.getenv("AFTERTONE_OWNER_PASSWORD")
+    if password:
+        auth = request.authorization
+        if not (
+            auth
+            and auth.type == "basic"
+            and auth.username == os.getenv("AFTERTONE_OWNER_USER", "aftertone")
+            and secrets.compare_digest(
+                (auth.password or "").encode(), password.encode()
+            )
+        ):
+            return Response(
+                "Sign in to Aftertone.",
+                401,
+                {"WWW-Authenticate": 'Basic realm="Aftertone", charset="UTF-8"'},
+            )
+        if request.method == "POST":
+            origin = os.getenv("PUBLIC_URL", request.host_url).rstrip("/")
+            if request.headers.get("Origin") != origin:
+                abort(403)
+            return
     if request.method == "POST" and request.headers.get("Origin"):
         if urlsplit(request.headers["Origin"]).netloc != request.host:
             abort(403)
@@ -190,6 +218,18 @@ def home():
     return app.send_static_file("index.html")
 
 
+@app.get("/healthz")
+def health():
+    with db() as c:
+        c.execute("SELECT 1").fetchone()
+    return jsonify(ok=True)
+
+
+@app.get("/privacy")
+def privacy():
+    return app.send_static_file("privacy.html")
+
+
 @app.get("/api/studio")
 def studio():
     who = owner()
@@ -211,6 +251,9 @@ def studio():
         linked = bool(
             c.execute("SELECT 1 FROM channels WHERE owner=?", (who,)).fetchone()
         )
+        destination = c.execute(
+            "SELECT channel_id,title FROM channel_destinations WHERE owner=?", (who,)
+        ).fetchone()
     edits, metrics = memories(who)
     return jsonify(
         projects=projects,
@@ -221,6 +264,8 @@ def studio():
         ],
         metrics=list(metrics.values()),
         linked=linked,
+        destination=dict(destination) if destination else None,
+        automation=automation.capabilities(),
         films=(ROOT / "exports/cinematic_video.mp4").is_file()
         and (ROOT / "exports/aftertone_short.mp4").is_file(),
         elevenlabs=bool(os.getenv("ELEVENLABS_API_KEY")),
@@ -289,6 +334,10 @@ def ingest():
         raise ValueError("Choose one source.")
     if link:
         checked(link)
+        if os.getenv("AFTERTONE_OWNER_PASSWORD") and youtube_id(link):
+            raise ValueError(
+                "In the private studio, use the original recording or its direct media link."
+            )
         if used + 512 * 1024**2 > limit:
             raise ValueError("The studio has reached its link import budget.")
     elif not media or not media.filename:
@@ -627,10 +676,17 @@ def download():
             "app.py",
             "sources.py",
             "chat.py",
+            "automation.py",
+            "youtube_upload.py",
+            "live_capture.py",
+            "framing.py",
+            "AFTERTONE-AUTOMATION.md",
             "kinetic.py",
             "narration.py",
             ".env.example",
             "Dockerfile",
+            "compose.yaml",
+            "Caddyfile",
             "demo.json",
             "brief.json",
             ".dockerignore",
@@ -658,11 +714,15 @@ def connect():
         raise ValueError("Configure YouTube OAuth on the server first.")
     owner()
     session["state"] = secrets.token_urlsafe(32)
+    session["youtube_return_automation"] = request.args.get("return") == "automation"
+    scope = "https://www.googleapis.com/auth/youtube.upload"
+    if os.getenv("AFTERTONE_OWNER_PASSWORD"):
+        scope += " https://www.googleapis.com/auth/youtube.readonly"
     args = dict(
         client_id=os.environ["GOOGLE_CLIENT_ID"],
         redirect_uri=os.environ["PUBLIC_URL"].rstrip("/") + "/youtube/callback",
         response_type="code",
-        scope="https://www.googleapis.com/auth/youtube.upload",
+        scope=scope,
         state=session["state"],
         access_type="offline",
         prompt="consent",
@@ -687,6 +747,74 @@ def google_token(**values):
     return r.json()
 
 
+automation = Automation(db, DATA, google_token, render_slots)
+
+
+def personal_access(job=None):
+    if not os.getenv("AFTERTONE_OWNER_PASSWORD") or (
+        job is not None and not JOB_ID.fullmatch(job)
+    ):
+        abort(404)
+    return owner()
+
+
+@app.route("/api/automation", methods=["GET", "POST"])
+def automation_jobs():
+    who = personal_access()
+    if request.method == "GET":
+        return jsonify(jobs=automation.list(who))
+    request.max_content_length = MAX_CHAT_BYTES + 5_000_000
+    rows = None
+    srt = request.files.get("srt")
+    if srt and srt.filename:
+        raw = srt.read(4_000_001)
+        if len(raw) > 4_000_000:
+            raise ValueError("Use an SRT file no larger than 4 MB.")
+        rows = parse_srt(raw.decode("utf-8-sig"))
+        if not 1 <= len(rows) <= 12000:
+            raise ValueError("Use an SRT with 1 to 12,000 timed captions.")
+    reactions = None
+    chat = request.files.get("chat")
+    if chat and chat.filename:
+        reactions = chat_peaks(
+            chat.read(MAX_CHAT_BYTES + 1),
+            chat.filename,
+            request.form.get("chat_terms", ""),
+        )
+    return jsonify(
+        id=automation.create(
+            who, request.form, rows, reactions, length(request.form.get("seconds", 30))
+        )
+    ), 202
+
+
+@app.post("/api/automation/<job>/<action>")
+def automation_change(job, action):
+    who = personal_access(job)
+    if action == "retry":
+        automation.retry(who, job)
+    elif action == "delete":
+        automation.delete(who, job)
+    else:
+        abort(404)
+    return jsonify(ok=True)
+
+
+@app.get("/api/automation/<job>/clips/<int:position>")
+def automation_clip(job, position):
+    path = automation.clip_path(personal_access(job), job, position)
+    if not path:
+        abort(404)
+    return send_file(
+        path,
+        mimetype="video/mp4",
+        conditional=True,
+        download_name=f"aftertone-{position}.mp4",
+        as_attachment=request.args.get("download") == "1",
+        max_age=0,
+    )
+
+
 @app.get("/youtube/callback")
 def callback():
     expected = session.pop("state", None)
@@ -699,12 +827,62 @@ def callback():
         redirect_uri=os.environ["PUBLIC_URL"].rstrip("/") + "/youtube/callback",
         grant_type="authorization_code",
     )
+    refresh = result.get("refresh_token")
+    if not refresh:
+        raise ValueError(
+            "Google did not grant offline access. Reconnect your channel and allow upload access."
+        )
+    destination = None
+    if os.getenv("AFTERTONE_OWNER_PASSWORD"):
+        response = requests.get(
+            "https://www.googleapis.com/youtube/v3/channels",
+            params={
+                "part": "snippet",
+                "mine": "true",
+                "fields": "items(id,snippet/title),nextPageToken",
+            },
+            headers={"Authorization": f"Bearer {result['access_token']}"},
+            timeout=(10, 30),
+        )
+        channels = response.json() if response.ok else {}
+        items = channels.get("items", [])
+        if len(items) != 1 or channels.get("nextPageToken"):
+            raise ValueError(
+                "Google did not identify a single YouTube channel. Reconnect with the intended channel and allow both permissions."
+            )
+        destination = items[0]["id"], items[0]["snippet"]["title"]
     with db() as c:
         c.execute(
             "INSERT OR REPLACE INTO channels VALUES(?,?)",
-            (owner(), result["refresh_token"]),
+            (owner(), refresh),
         )
-    return redirect("/")
+        if destination:
+            c.execute(
+                "INSERT OR REPLACE INTO channel_destinations VALUES(?,?,?)",
+                (owner(), *destination),
+            )
+    return redirect(
+        "/?automation=1" if session.pop("youtube_return_automation", False) else "/"
+    )
+
+
+@app.post("/youtube/disconnect")
+def disconnect_youtube():
+    who = personal_access()
+    with db() as c:
+        c.execute("BEGIN IMMEDIATE")
+        if c.execute(
+            "SELECT 1 FROM automations WHERE owner=? AND status IN ('Queued','Running')",
+            (who,),
+        ).fetchone():
+            raise ValueError("Wait for the active automation before disconnecting.")
+        c.execute("DELETE FROM channels WHERE owner=?", (who,))
+        c.execute("DELETE FROM channel_destinations WHERE owner=?", (who,))
+        c.execute(
+            "UPDATE calendar SET auto=0,status='Channel disconnected' WHERE owner=? AND status='Scheduled'",
+            (who,),
+        )
+    return jsonify(ok=True)
 
 
 @app.post("/api/projects/<pid>/<cid>/schedule")
@@ -831,6 +1009,8 @@ if __name__ == "__main__":
     from waitress import serve
 
     threading.Thread(target=worker, daemon=True).start()
+    if automation.capabilities()["enabled"]:
+        threading.Thread(target=automation.worker, daemon=True).start()
     serve(
         app,
         host=os.getenv("HOST", "127.0.0.1"),

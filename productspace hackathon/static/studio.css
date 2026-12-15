@@ -708,3 +708,75 @@ dialog[open] {
     }
   }
 }
+
+.automation-desk {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  gap: clamp(1rem, 4vw, 3rem);
+  align-items: start;
+}
+
+.automation-form {
+  display: grid;
+  gap: 0.9rem;
+}
+
+.automation-form label:not(.checkbox) {
+  display: grid;
+  gap: 0.35rem;
+}
+
+.automation-form :is(input, select, textarea) {
+  min-width: 0;
+}
+
+.automation-form fieldset {
+  margin: 0;
+  min-width: 0;
+  border: 1px solid currentColor;
+  padding: 0.75rem;
+}
+
+.automation-form fieldset[hidden] {
+  display: none;
+}
+
+.automation-form .primary {
+  justify-self: start;
+}
+
+.automation-settings {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.7rem 1rem;
+}
+
+.automation-settings input[type="number"] {
+  max-width: 7ch;
+}
+
+.automation-job {
+  margin-bottom: 1rem;
+  overflow-wrap: anywhere;
+}
+
+.automation-clips details {
+  padding: 0.55rem 0;
+}
+
+.automation-clips video {
+  display: block;
+  width: min(100%, 18rem);
+  aspect-ratio: 9 / 16;
+  background: #181920;
+}
+
+@media (max-width: 780px) {
+  .automation-desk {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+.automation-form .composer-option summary {
+  color: var(--ink, #211d18);
+}

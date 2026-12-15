@@ -3,15 +3,16 @@
 import ipaddress
 import json
 import re
+import shutil
 import socket
 import subprocess
 import sys
-import time
 import tempfile
-import shutil
-from media import FF
-from urllib.parse import urljoin, urlsplit, parse_qs, unquote
+import time
 from pathlib import Path
+from urllib.parse import parse_qs, unquote, urljoin, urlsplit
+
+from media import FF
 
 MAX_BYTES = 512 * 1024**2
 
@@ -182,16 +183,68 @@ def fetch_youtube(video, path, window=None):
         return title[:150]
 
 
-def fetch(url, path, window=None):
+def approved_source(url, hosts):
+    if not url.isascii() or re.search(r"[\x00-\x20\x7f\\]", url):
+        raise ValueError("Use an encoded HTTPS media URL.")
+    parsed = checked(url)
+    if parsed.hostname in {
+        "youtube.com",
+        "www.youtube.com",
+        "m.youtube.com",
+        "youtu.be",
+    }:
+        raise ValueError(
+            "Use the original media or stream feed for a YouTube recording."
+        )
+    if parsed.hostname not in hosts:
+        raise ValueError("Use a direct media URL from an approved source host.")
+    return parsed
+
+
+def bounded_transfer(args, path):
+    """Enforce the streaming byte cap even with older curl and chunked responses."""
+    with (
+        tempfile.TemporaryFile() as metadata,
+        subprocess.Popen(
+            args,
+            stdout=subprocess.PIPE,
+            stderr=metadata,
+        ) as process,
+    ):
+        try:
+            size = 0
+            with path.open("wb") as output:
+                while chunk := process.stdout.read(64 * 1024):
+                    size += len(chunk)
+                    if size > MAX_BYTES:
+                        raise ValueError("The source exceeds the 512 MiB import limit.")
+                    output.write(chunk)
+        except BaseException:
+            if process.poll() is None:
+                process.kill()
+            raise
+        if process.wait() != 0:
+            raise ValueError(
+                "Download failed. Check the link, file size and access permissions."
+            )
+        metadata.seek(0)
+        return metadata.read().decode("utf-8", errors="replace").split("\n", 2)
+
+
+def fetch(url, path, window=None, *, allowed_hosts=None):
     checked(url)
-    video = youtube_id(url)
+    video = youtube_id(url) if allowed_hosts is None else None
     if video:
         return fetch_youtube(video, path, window)
     if window:
         raise ValueError("A timed section requires a YouTube video link.")
     deadline = time.monotonic() + 240
     for _ in range(6):
-        parsed = checked(url)
+        parsed = (
+            approved_source(url, allowed_hosts)
+            if allowed_hosts is not None
+            else checked(url)
+        )
         host = parsed.hostname.encode("idna").decode()
         ips = {
             ipaddress.ip_address(row[4][0])
@@ -218,7 +271,6 @@ def fetch(url, path, window=None):
             "--noproxy",
             "*",
             "--silent",
-            "--show-error",
             "--globoff",
             "--proto",
             "=https",
@@ -228,19 +280,12 @@ def fetch(url, path, window=None):
             str(MAX_BYTES),
             "--max-time",
             str(max(1, int(deadline - time.monotonic()))),
-            "--output",
-            str(path),
             "--write-out",
-            "%{http_code}\n%{redirect_url}\n%{content_type}",
+            "%{stderr}%{http_code}\n%{redirect_url}\n%{content_type}",
             "--",
             url,
         ]
-        p = subprocess.run(args, capture_output=True, text=True, timeout=245)
-        if p.returncode:
-            raise ValueError(
-                "Download failed. Check the link, file size and access permissions."
-            )
-        status, redirect, mime = p.stdout.split("\n", 2)
+        status, redirect, mime = bounded_transfer(args, path)
         if status.startswith("3") and redirect:
             url = urljoin(url, redirect)
             continue

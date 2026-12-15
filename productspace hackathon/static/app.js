@@ -11,13 +11,14 @@ const stamp = (n) =>
   Math.floor(n / 60) + ":" + String(Math.floor(n % 60)).padStart(2, "0");
 const pages = {
   studio: "Clip studio",
+  automation: "Link to Shorts",
   calendar: "Content calendar",
   memory: "Brand memory",
   brief: "Project brief",
 };
 let state,
   project,
-  page = "studio",
+  page = new URLSearchParams(location.search).has("automation") ? "automation" : "studio",
   filter = "All arcs",
   current,
   platform = "YouTube",
@@ -206,6 +207,166 @@ function navigate(destination, playFilm = false) {
   }
 }
 
+function paintAutomation(header) {
+  const setup = state.automation;
+  if (!setup.enabled || (!setup.recording && !setup.live)) {
+    $("main").innerHTML = header + `</div><div class="empty">
+      <p>Set an owner password and at least one approved media host on the Aftertone server to enable link automation.</p>
+      <p>The worker handles the source and rendered files on the server.</p>
+    </div>`;
+    return;
+  }
+  $("main").innerHTML = header + `</div><div class="automation-desk">
+    <form class="briefarticle automation-form" id="automatic">
+      <h2>Share an original</h2>
+      <p>Find up to five moments and render captioned vertical videos. The source stays off your device.</p>
+      <label>Source type <select name="source_kind">
+        ${setup.recording ? '<option value="recording">Finished recording</option>' : ""}
+        ${setup.live ? '<option value="live">Active HLS feed</option>' : ""}
+      </select></label>
+      <label>Direct HTTPS link <input name="link" type="url" maxlength="4096" required placeholder="https://…"></label>
+      <p class="source-limits">Use an original file URL or your approved live feed. YouTube watch pages, viewer pages and protected streams are unsupported. Maximum source size is 512 MiB.</p>
+      <div class="automation-settings">
+        <label>Clip seconds <input name="seconds" type="number" min="30" max="180" value="40" required></label>
+        <label>Spoken language <select name="language"><option value="en-IN">English</option><option value="hi-IN">Hindi</option></select></label>
+        <label>Portrait layout <select name="framing"><option value="speaker">Follow the face</option><option value="gameplay">Webcam + gameplay</option><option value="fit">Keep full frame</option></select></label>
+      </div>
+      <fieldset id="recording-options">
+        <legend>Recording options</legend>
+        <p>Up to three hours. Five separate 40-second clips need at least 3 minutes 20 seconds of source with enough speech throughout.</p>
+        <label>Timed captions, optional <input name="srt" type="file" accept=".srt"></label>
+        ${chatOptions()}
+      </fieldset>
+      <fieldset id="live-options">
+        <legend>Live options</legend>
+        <p>Capture a window starting near the live edge. An unencrypted MPEG-TS HLS feed is required.</p>
+        <label>Capture minutes <input name="capture_minutes" type="number" min="3" max="15" value="10" required></label>
+        ${setup.live_chat ? `<label>YouTube live video ID, optional <input name="chat_video_id" pattern="[A-Za-z0-9_\\-]{11}" maxlength="11"></label>
+        <label>Chat delay in seconds <input name="chat_delay" type="number" min="0" max="90" value="0" required></label>
+        <p>Uses public chat from an active broadcast when the source playlist has a wall-clock timestamp.</p>` : ""}
+      </fieldset>
+      <label class="checkbox"><input type="checkbox" name="rights" required> I have permission to clip this source and reuse the audio.</label>
+      ${state.destination ? `<p>Connected to <strong>${esc(state.destination.title)}</strong>
+        <button type="button" id="disconnect-channel" class="text-button">Disconnect</button></p>
+        <input type="hidden" name="channel_id" value="${esc(state.destination.channel_id)}">
+        <label class="checkbox"><input type="checkbox" name="publish"> Upload all completed clips to ${esc(state.destination.title)} on YouTube</label>
+        <fieldset id="youtube-options" disabled hidden>
+          <legend>YouTube upload</legend>
+          <label>Title prefix <input name="title_prefix" maxlength="96" required></label>
+          <p>Aftertone adds a clip number to each title.</p>
+          <label>Description <textarea name="description" maxlength="4500" rows="2"></textarea></label>
+          <div class="automation-settings">
+            <label>Visibility <select name="visibility"><option value="private">Private</option><option value="unlisted">Unlisted</option><option value="public">Public</option></select></label>
+            <label>Audience <select name="audience" required><option value="">Choose audience</option><option value="general">Not made for kids</option><option value="kids">Made for kids</option></select></label>
+          </div>
+        </fieldset>` : state.youtube ? '<p><a href="/youtube/connect?return=automation">Connect your YouTube channel to enable uploads</a></p>' : "<p>Configure Google OAuth on the server to enable YouTube uploads.</p>"}
+      <button type="submit" class="primary">Start automation</button>
+      <output id="automation-submit-status" role="status"></output>
+      <a href="/privacy" target="_blank" rel="noopener">Privacy and YouTube data</a>
+    </form>
+    <section aria-labelledby="automation-jobs-title"><h2 id="automation-jobs-title">Runs</h2>
+      <div id="automation-jobs"><p>Loading runs…</p></div></section>
+    </div>`;
+
+  const form = $("automatic");
+  const toggle = (field, visible) => {
+    if (!field) return;
+    field.hidden = !visible;
+    field.disabled = !visible;
+  };
+  const update = () => {
+    const isLive = form.elements.source_kind.value === "live";
+    toggle($("recording-options"), !isLive);
+    toggle($("live-options"), isLive);
+    toggle($("youtube-options"), form.elements.publish?.checked);
+  };
+  form.onchange = update;
+  update();
+  bind("disconnect-channel", async () => {
+    if (!window.confirm("Disconnect this YouTube channel from Aftertone? Scheduled YouTube uploads will be disabled.")) return;
+    await api("/youtube/disconnect", {});
+    await refresh();
+  });
+
+  let requestId = null;
+  let version = "";
+  let timer;
+  async function refreshJobs() {
+    clearTimeout(timer);
+    const panel = $("automation-jobs");
+    if (!panel || $("automatic") !== form) return;
+    try {
+      const data = await api("/api/automation");
+      if ($("automatic") !== form) return;
+      const snapshot = JSON.stringify(data.jobs);
+      if (version !== snapshot) {
+        version = snapshot;
+        panel.innerHTML = data.jobs.map((job) => `<article class="moment automation-job">
+          <h3>${esc(job.title)}</h3><p><strong>${esc(job.status)}</strong> · ${esc(job.detail)}</p>
+          ${job.visibility ? `<p>YouTube · ${esc(job.destination?.title || "Connected channel")} · ${esc(job.visibility)}</p>` : ""}
+          ${job.clips.length ? `<div class="automation-clips">${job.clips.map((clip) => {
+            const path = "/api/automation/" + job.id + "/clips/" + clip.position;
+            return `<details><summary>${stamp(clip.start)}–${stamp(clip.end)} · ${esc(clip.title)}</summary>
+              <p>${esc(clip.reason)}</p>
+              <video src="${path}" controls playsinline preload="none" aria-label="${esc(clip.title)}"></video>
+              <div class="actions"><a class="outline" href="${path}?download=1">MP4</a>
+              ${clip.video ? `<a class="outline" target="_blank" rel="noopener" href="https://www.youtube.com/watch?v=${esc(clip.video)}">YouTube ↗</a>` : ""}</div></details>`;
+          }).join("")}</div>` : ""}
+          <div class="actions">
+            ${job.status === "Failed" ? `<button class="outline" data-job="${job.id}" data-operation="retry">Retry</button>` : ""}
+            ${job.status !== "Running" ? `<button class="text-button" data-job="${job.id}" data-operation="delete">Remove run</button>` : ""}
+          </div>
+        </article>`).join("") || '<div class="empty">No automation runs yet.</div>';
+      }
+      if (data.jobs.some((job) => ["Running", "Queued"].includes(job.status))) {
+        timer = setTimeout(refreshJobs, 2500);
+      }
+    } catch (e) {
+      panel.textContent = e.message;
+      timer = setTimeout(refreshJobs, 5000);
+    }
+  }
+
+  $("automation-jobs").onclick = async (event) => {
+    const button = event.target.closest("button[data-job]");
+    if (!button) return;
+    if (button.dataset.operation === "delete" && !window.confirm("Remove this run and its server-side clips? Any YouTube uploads will stay on your channel.")) return;
+    button.disabled = true;
+    try {
+      await api("/api/automation/" + button.dataset.job + "/" + button.dataset.operation, {});
+      await refreshJobs();
+    } catch (e) {
+      message(e.message);
+    } finally {
+      button.disabled = false;
+    }
+  };
+
+  form.onsubmit = async (event) => {
+    event.preventDefault();
+    const button = form.querySelector('button[type="submit"]');
+    const status = $("automation-submit-status");
+    button.disabled = true;
+    status.textContent = "Queuing…";
+    try {
+      const data = new FormData(form);
+      requestId ??= Array.from(crypto.getRandomValues(new Uint8Array(16)), (value) => value.toString(16).padStart(2, "0")).join("");
+      data.set("request_id", requestId);
+      await api("/api/automation", data);
+      requestId = null;
+      status.textContent = "Run queued. You can close this tab.";
+      form.reset();
+      update();
+      await refreshJobs();
+    } catch (e) {
+      status.textContent = e.message;
+    } finally {
+      button.disabled = false;
+    }
+  };
+  refreshJobs();
+}
+
 function paint() {
   window.mountCoverMotion?.();
   document.querySelectorAll("nav button").forEach((b) => {
@@ -215,6 +376,10 @@ function paint() {
     else b.removeAttribute("aria-current");
   });
   const header = '<div class="heading"><div><h1>' + pages[page] + "</h1></div>";
+  if (page === "automation") {
+    paintAutomation(header);
+    return;
+  }
   if (page === "brief") {
     $("main").innerHTML =
       header +

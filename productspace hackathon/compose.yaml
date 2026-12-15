@@ -1,0 +1,35 @@
+services:
+  studio:
+    build: .
+    env_file: .env
+    environment:
+      HOST: 0.0.0.0
+      PORT: 8787
+      AFTERTONE_DATA: /studio/data
+      AFTERTONE_OWNER_PASSWORD: ${AFTERTONE_OWNER_PASSWORD:?Set an owner password in .env}
+    volumes:
+      - studio-data:/studio/data
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8787/healthz', timeout=3)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+
+  proxy:
+    image: caddy:2-alpine
+    environment:
+      AFTERTONE_DOMAIN: ${AFTERTONE_DOMAIN:?Set the DNS hostname in .env}
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - proxy-data:/data
+      - proxy-config:/config
+    restart: unless-stopped
+
+volumes:
+  studio-data:
+  proxy-data:
+  proxy-config:
