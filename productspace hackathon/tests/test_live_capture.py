@@ -160,7 +160,9 @@ class LiveCaptureTests(unittest.TestCase):
             def run_with_diagnostics(*args, **kwargs):
                 result = ffmpeg_run(*args, **kwargs)
                 if result.returncode:
-                    print(result.stderr.decode(errors="replace"))
+                    print(
+                        f"FFmpeg exited with {result.returncode}: {result.stderr.decode(errors='replace')}"
+                    )
                 return result
 
             with (
