@@ -66,7 +66,7 @@ class LiveCaptureTests(unittest.TestCase):
                 live_capture.checked_live_url(url, HOSTS)
         for tag in (
             "#EXT-X-BYTERANGE:200@0",
-            '#EXT-X-MAP:URI="init.mp4"',
+            '#EXT-X-MAP:URI="init.mp4",BYTERANGE="200@0"',
             '#EXT-X-KEY:METHOD=AES-128,URI="https://media.example/key"',
         ):
             with self.subTest(tag=tag), self.assertRaises(ValueError):
@@ -107,6 +107,36 @@ class LiveCaptureTests(unittest.TestCase):
         self.assertEqual(chat.peaks(None, 180), [])
 
     def test_capture_uses_live_edge_and_creates_playable_bounded_video(self):
+        self.check_capture("mpegts", "ts")
+
+    def test_capture_uses_fmp4_init_once_and_normalizes_the_live_edge(self):
+        self.check_capture("fmp4", "m4s")
+
+    def test_fmp4_initialization_must_use_an_approved_host(self):
+        playlist = (
+            b"#EXTM3U\n#EXT-X-TARGETDURATION:10\n"
+            b'#EXT-X-MAP:URI="https://unapproved.example/init.mp4"\n'
+            b"#EXTINF:10,\nfirst.m4s\n"
+        )
+        network_get = live_capture.get_live
+
+        def get(url, *args):
+            if url == URL:
+                return url, playlist
+            return network_get(url, *args)
+
+        with (
+            tempfile.TemporaryDirectory() as work,
+            patch.object(live_capture, "get_live", side_effect=get),
+            patch.object(live_capture, "PinnedHTTPS") as connection,
+            self.assertRaisesRegex(ValueError, "approved HTTPS host"),
+        ):
+            live_capture.capture_live(
+                URL, Path(work) / "source", minutes=3, hosts=HOSTS
+            )
+        connection.assert_not_called()
+
+    def check_capture(self, segment_type, extension):
         with tempfile.TemporaryDirectory() as work:
             directory = Path(work)
             run(
@@ -120,7 +150,7 @@ class LiveCaptureTests(unittest.TestCase):
                     "-i",
                     "sine=frequency=200:sample_rate=16000",
                     "-t",
-                    180,
+                    190,
                     "-c:v",
                     "libx264",
                     "-g",
@@ -131,19 +161,20 @@ class LiveCaptureTests(unittest.TestCase):
                     10,
                     "-hls_list_size",
                     0,
+                    "-hls_segment_type",
+                    segment_type,
                     directory / "complete.m3u8",
                 ],
                 timeout=30,
             )
             complete = (directory / "complete.m3u8").read_bytes()
+            init_tag = b'#EXT-X-MAP:URI="init.mp4"\n' if segment_type == "fmp4" else b""
             initial = (
                 b"#EXTM3U\n#EXT-X-TARGETDURATION:10\n#EXT-X-MEDIA-SEQUENCE:0\n"
-                b"#EXTINF:10,\nnever-fetch.ts\n#EXTINF:10,\ncomplete0.ts\n"
+                + init_tag
+                + f"#EXTINF:10,\nnever-fetch.{extension}\n#EXTINF:10,\ncomplete1.{extension}\n".encode()
             )
-            final = complete.replace(
-                b"#EXT-X-MEDIA-SEQUENCE:0", b"#EXT-X-MEDIA-SEQUENCE:1"
-            )
-            playlist = iter((initial, final))
+            playlist = iter((initial, complete))
             seen = []
 
             def get(url, hosts, limit, deadline, context):
@@ -174,9 +205,26 @@ class LiveCaptureTests(unittest.TestCase):
             duration, video = probe(output)
             self.assertTrue(video)
             self.assertLessEqual(abs(duration - 180), 1)
+            run(
+                [
+                    "-i",
+                    output,
+                    "-map",
+                    "0:v:0",
+                    "-map",
+                    "0:a:0",
+                    "-t",
+                    1,
+                    "-f",
+                    "null",
+                    "-",
+                ]
+            )
             self.assertEqual(peaks, [])
-            self.assertNotIn("never-fetch.ts", seen)
-            self.assertEqual(seen.count("complete0.ts"), 1)
+            self.assertNotIn(f"never-fetch.{extension}", seen)
+            self.assertNotIn(f"complete0.{extension}", seen)
+            self.assertEqual(seen.count(f"complete1.{extension}"), 1)
+            self.assertEqual(seen.count("init.mp4"), int(segment_type == "fmp4"))
 
 
 if __name__ == "__main__":

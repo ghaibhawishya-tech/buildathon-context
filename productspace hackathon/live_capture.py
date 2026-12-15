@@ -7,6 +7,7 @@ import math
 import re
 import socket
 import ssl
+import struct
 import subprocess
 import tempfile
 import time
@@ -21,6 +22,7 @@ from chat import chat_peaks
 from media import run
 
 MAX_PLAYLIST = 512 * 1024
+MAX_INIT = 4 * 1024**2
 MAX_SEGMENT = 32 * 1024**2
 MAX_CAPTURE = 512 * 1024**2
 REDIRECTS = {301, 302, 303, 307, 308}
@@ -127,6 +129,7 @@ class Segment:
     uri: str
     seconds: float
     wall_time: float | None
+    initialization: str | None
 
 
 @dataclass(frozen=True)
@@ -155,7 +158,7 @@ def parse_playlist(body):
     if not lines or lines[0] != "#EXTM3U":
         raise ValueError("Paste a direct live HLS playlist URL (.m3u8).")
     sequence, target = 0, 6
-    duration = bandwidth = wall_time = None
+    duration = bandwidth = wall_time = initialization = None
     separate_audio = finished = False
     variants, segments = [], []
     for line in lines[1:]:
@@ -187,19 +190,25 @@ def parse_playlist(body):
                 wall_time = None
         elif tag == "#EXT-X-ENDLIST":
             finished = True
+        elif tag == "#EXT-X-MAP":
+            init = re.fullmatch(r'URI="([^"]+)"', value)
+            if init is None:
+                raise ValueError(
+                    "Use a complete fMP4 initialization file without a byte range."
+                )
+            initialization = init[1]
         elif tag in (
-            "#EXT-X-MAP",
             "#EXT-X-BYTERANGE",
             "#EXT-X-DISCONTINUITY",
             "#EXT-X-GAP",
             "#EXT-X-SKIP",
         ):
-            raise ValueError("Use a continuous MPEG-TS HLS feed with full segments.")
+            raise ValueError("Use a continuous HLS feed with full segments.")
         elif tag == "#EXT-X-KEY" and value != "METHOD=NONE":
-            raise ValueError("Use an unencrypted, authorized MPEG-TS HLS feed.")
+            raise ValueError("Use an unencrypted, authorized HLS feed.")
         elif not line.startswith("#"):
             if duration is not None:
-                segments.append(Segment(line, duration, wall_time))
+                segments.append(Segment(line, duration, wall_time, initialization))
                 if wall_time is not None:
                     wall_time += duration
                 duration = None
@@ -211,12 +220,48 @@ def parse_playlist(body):
             "The HLS playlist is invalid or uses unsupported segment durations."
         )
     if not segments and not variants and not finished:
-        raise ValueError(
-            "The live playlist has no complete MPEG-TS segments to capture."
-        )
+        raise ValueError("The live playlist has no complete segments to capture.")
     return Playlist(
         sequence, segments, target, finished, min(variants)[1] if variants else None
     )
+
+
+def mp4_boxes(payload):
+    """Read top-level ISO media boxes without opening embedded references."""
+    offset = 0
+    types = set()
+    while offset < len(payload):
+        remaining = len(payload) - offset
+        if remaining < 8:
+            raise ValueError("The fMP4 feed contains an incomplete media box.")
+        length, kind = struct.unpack_from(">I4s", payload, offset)
+        header = 8
+        if length == 1 and remaining >= 16:
+            length = struct.unpack_from(">Q", payload, offset + 8)[0]
+            header = 16
+        elif length == 0:
+            length = remaining
+        if not header <= length <= remaining:
+            raise ValueError("The fMP4 feed contains an invalid media box.")
+        types.add(kind)
+        offset += length
+    return types
+
+
+def check_segment(payload, fragmented):
+    if fragmented:
+        boxes = mp4_boxes(payload)
+        if not {b"moof", b"mdat"} <= boxes or b"moov" in boxes:
+            raise ValueError("The HLS link must serve complete fMP4 media fragments.")
+    elif (
+        len(payload) < 376
+        or len(payload) % 188
+        or payload[0] != 0x47
+        or payload[188] != 0x47
+    ):
+        raise ValueError(
+            "Use clear MPEG-TS segments or fMP4 segments with an initialization map."
+        )
 
 
 class PublicLiveChat:
@@ -326,10 +371,10 @@ def capture_live(
     wanted = minutes * 60
     deadline = time.monotonic() + wanted + 75
     elapsed = size = 0
-    next_sequence = origin = None
+    next_sequence = origin = initialization = None
     path = Path(path)
     with tempfile.TemporaryDirectory(dir=path.parent, prefix="capture-") as directory:
-        raw = Path(directory) / "live.ts"
+        raw = Path(directory) / "live.media"
         with raw.open("wb") as stream:
             while elapsed < wanted:
                 url, body = get_live(url, hosts, MAX_PLAYLIST, deadline, context)
@@ -344,7 +389,7 @@ def capture_live(
                     )
                     playlist = parse_playlist(body)
                     if playlist.variant:
-                        raise ValueError("Use a direct MPEG-TS live media playlist.")
+                        raise ValueError("Use a direct HLS live media playlist.")
                 if next_sequence is None:
                     if playlist.finished:
                         raise ValueError(
@@ -360,6 +405,30 @@ def capture_live(
                 for index, segment in enumerate(playlist.segments, playlist.sequence):
                     if index < next_sequence:
                         continue
+                    segment_init = (
+                        urljoin(url, segment.initialization)
+                        if segment.initialization
+                        else None
+                    )
+                    if size == 0 and segment_init:
+                        initialization = segment_init
+                        _, header = get_live(
+                            initialization, hosts, MAX_INIT, deadline, context
+                        )
+                        boxes = mp4_boxes(header)
+                        if (
+                            not {b"ftyp", b"moov"} <= boxes
+                            or {b"moof", b"mdat"} & boxes
+                        ):
+                            raise ValueError(
+                                "The HLS link returned an invalid fMP4 initialization file."
+                            )
+                        stream.write(header)
+                        size += len(header)
+                    elif segment_init != initialization:
+                        raise ValueError(
+                            "The live feed changed media format or initialization."
+                        )
                     _, payload = get_live(
                         urljoin(url, segment.uri),
                         hosts,
@@ -367,13 +436,7 @@ def capture_live(
                         deadline,
                         context,
                     )
-                    if (
-                        len(payload) < 376
-                        or len(payload) % 188
-                        or payload[0] != 0x47
-                        or payload[188] != 0x47
-                    ):
-                        raise ValueError("Use unencrypted MPEG-TS HLS segments.")
+                    check_segment(payload, fragmented=initialization is not None)
                     if segment.wall_time is not None and origin is None:
                         origin = segment.wall_time - elapsed
                     stream.write(payload)
@@ -400,8 +463,11 @@ def capture_live(
                 [
                     "-protocol_whitelist",
                     "file",
-                    "-f",
-                    "mpegts",
+                    *(
+                        ["-f", "mov", "-enable_drefs", "0"]
+                        if initialization
+                        else ["-f", "mpegts"]
+                    ),
                     "-i",
                     raw,
                     "-map",

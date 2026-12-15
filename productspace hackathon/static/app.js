@@ -239,7 +239,7 @@ function paintAutomation(header) {
       </fieldset>
       <fieldset id="live-options">
         <legend>Live options</legend>
-        <p>Capture a window starting near the live edge. An unencrypted MPEG-TS HLS feed is required.</p>
+        <p>Capture a window starting near the live edge. Use an unencrypted MPEG-TS or fragmented MP4 HLS feed with full segments.</p>
         <label>Capture minutes <input name="capture_minutes" type="number" min="3" max="15" value="10" required></label>
         ${setup.live_chat ? `<label>YouTube live video ID, optional <input name="chat_video_id" pattern="[A-Za-z0-9_\\-]{11}" maxlength="11"></label>
         <label>Chat delay in seconds <input name="chat_delay" type="number" min="0" max="90" value="0" required></label>
