@@ -1,3 +1,4 @@
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -154,9 +155,18 @@ class LiveCaptureTests(unittest.TestCase):
 
             fake_time = SimpleNamespace(monotonic=lambda: 0, sleep=lambda _: None)
             output = directory / "source"
+            ffmpeg_run = subprocess.run
+
+            def run_with_diagnostics(*args, **kwargs):
+                result = ffmpeg_run(*args, **kwargs)
+                if result.returncode:
+                    print(result.stderr.decode(errors="replace"))
+                return result
+
             with (
                 patch.object(live_capture, "time", fake_time),
                 patch.object(live_capture, "get_live", side_effect=get),
+                patch.object(subprocess, "run", side_effect=run_with_diagnostics),
             ):
                 peaks = live_capture.capture_live(URL, output, minutes=3, hosts=HOSTS)
             duration, video = probe(output)
