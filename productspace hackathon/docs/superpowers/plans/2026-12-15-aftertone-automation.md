@@ -19,7 +19,8 @@ Use an operator-approved HTTPS source host, owner-only access, original audio, a
 - [x] Bind each job to the connected channel credentials at submission. Persist the YouTube transfer session and test an interruption, resumable offset, and an expired session.
 - [x] Add studio controls for authorized link submission, framing, live capture, explicit upload consent, status, and output playback.
 - [x] Document supported inputs and failure modes and validate a direct HTTPS recording in desktop and mobile Chromium.
-- [ ] Build and run Compose on the target VM and exercise a real YouTube upload using the owner’s authorized channel.
+- [x] Build and run the studio container and verify Compose startup and Caddy configuration on hosted ARM64 and x64 Linux runners.
+- [ ] Deploy to the target VM and exercise a real private YouTube upload using the owner’s authorized channel.
 
 ## Review cases
 
